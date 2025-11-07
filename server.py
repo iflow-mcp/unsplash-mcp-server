@@ -1,78 +1,96 @@
-# -*- coding: utf-8 -*-
 #!/usr/bin/env python3
 
+import asyncio
+import json
 import os
-from dataclasses import dataclass
-from typing import Optional, List, Dict, Union
+import sys
+from typing import Any, Dict, List, Optional, Union
 
 import httpx
 from dotenv import load_dotenv
-from fastmcp import FastMCP
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import Tool, TextContent
 
 # Load environment variables
 load_dotenv()
 
-# Create an MCP server
-mcp = FastMCP("Unsplash MCP Server")
+# Create MCP server
+server = Server("unsplash-mcp-server")
 
+@server.list_tools()
+async def list_tools() -> List[Tool]:
+    """List available tools."""
+    return [
+        Tool(
+            name="search_photos",
+            description="Search for Unsplash photos",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search keyword"
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number (1-based)",
+                        "default": 1
+                    },
+                    "per_page": {
+                        "type": "integer",
+                        "description": "Results per page (1-30)",
+                        "default": 10
+                    },
+                    "order_by": {
+                        "type": "string",
+                        "description": "Sort method (relevant or latest)",
+                        "default": "relevant"
+                    },
+                    "color": {
+                        "type": "string",
+                        "description": "Color filter (black_and_white, black, white, yellow, orange, red, purple, magenta, green, teal, blue)",
+                        "optional": True
+                    },
+                    "orientation": {
+                        "type": "string",
+                        "description": "Orientation filter (landscape, portrait, squarish)",
+                        "optional": True
+                    }
+                },
+                "required": ["query"]
+            }
+        )
+    ]
 
-@dataclass
-class UnsplashPhoto:
-    id: str
-    description: Optional[str]
-    urls: Dict[str, str]
-    width: int
-    height: int
+@server.call_tool()
+async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+    """Handle tool calls."""
+    if name == "search_photos":
+        return await search_photos(**arguments)
+    else:
+        raise ValueError(f"Unknown tool: {name}")
 
-
-@mcp.tool()
 async def search_photos(
-        query: str,
-        page: Union[int, str] = 1,
-        per_page: Union[int, str] = 10,
-        order_by: str = "relevant",
-        color: Optional[str] = None,
-        orientation: Optional[str] = None
-) -> List[UnsplashPhoto]:
-    """
-    Search for Unsplash photos
-    
-    Args:
-        query: Search keyword
-        page: Page number (1-based)
-        per_page: Results per page (1-30)
-        order_by: Sort method (relevant or latest)
-        color: Color filter (black_and_white, black, white, yellow, orange, red, purple, magenta, green, teal, blue)
-        orientation: Orientation filter (landscape, portrait, squarish)
-    
-    Returns:
-        List[UnsplashPhoto]: List of search results containing photo objects with the following properties:
-            - id: Unique identifier for the photo
-            - description: Optional text description of the photo
-            - urls: Dictionary of available image URLs in different sizes
-            - width: Original image width in pixels
-            - height: Original image height in pixels
-    """
+    query: str,
+    page: int = 1,
+    per_page: int = 10,
+    order_by: str = "relevant",
+    color: Optional[str] = None,
+    orientation: Optional[str] = None
+) -> List[TextContent]:
+    """Search for Unsplash photos."""
     access_key = os.getenv("UNSPLASH_ACCESS_KEY")
     if not access_key:
-        raise ValueError("Missing UNSPLASH_ACCESS_KEY environment variable")
-
-    # 确保page是整数类型
-    try:
-        page_int = int(page)
-    except (ValueError, TypeError):
-        page_int = 1
-
-    # 确保per_page是整数类型
-    try:
-        per_page_int = int(per_page)
-    except (ValueError, TypeError):
-        per_page_int = 10
+        return [TextContent(
+            type="text",
+            text="Error: Missing UNSPLASH_ACCESS_KEY environment variable"
+        )]
 
     params = {
         "query": query,
-        "page": page_int,
-        "per_page": min(per_page_int, 30),
+        "page": page,
+        "per_page": min(per_page, 30),
         "order_by": order_by,
     }
 
@@ -96,19 +114,41 @@ async def search_photos(
             response.raise_for_status()
             data = response.json()
 
-            return [
-                UnsplashPhoto(
-                    id=photo["id"],
-                    description=photo.get("description"),
-                    urls=photo["urls"],
-                    width=photo["width"],
-                    height=photo["height"]
-                )
-                for photo in data["results"]
-            ]
+            results = []
+            for photo in data["results"]:
+                photo_info = {
+                    "id": photo["id"],
+                    "description": photo.get("description"),
+                    "urls": photo["urls"],
+                    "width": photo["width"],
+                    "height": photo["height"]
+                }
+                results.append(photo_info)
+
+            return [TextContent(
+                type="text",
+                text=json.dumps(results, indent=2)
+            )]
+
     except httpx.HTTPStatusError as e:
-        print(f"HTTP error: {e.response.status_code} - {e.response.text}")
-        raise
+        return [TextContent(
+            type="text",
+            text=f"HTTP error: {e.response.status_code} - {e.response.text}"
+        )]
     except Exception as e:
-        print(f"Request error: {str(e)}")
-        raise
+        return [TextContent(
+            type="text",
+            text=f"Request error: {str(e)}"
+        )]
+
+async def main():
+    """Main entry point."""
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options()
+        )
+
+if __name__ == "__main__":
+    asyncio.run(main())
